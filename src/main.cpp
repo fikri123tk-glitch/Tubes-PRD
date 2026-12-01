@@ -1,5 +1,5 @@
 #include <Arduino.h>
-
+#include <DHT.h>
 #include <Wire.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -9,6 +9,7 @@
 #include "esp_system.h"
 #define PAKAI_RFID  1
 #define PAKAI_SERVO 1
+#define GAS_PANAS_MS 20000 
 
 // ---------- pin ----------
 #define TFT_CS  5
@@ -17,6 +18,8 @@
 #define SDA_PIN 21
 #define SCL_PIN 22
 #define MPU_ADDR 0x68
+#define DHT_PIN 14
+#define Gas_PIN 34
 
 #define SPI_SCK  18
 #define SPI_MISO 19
@@ -49,6 +52,7 @@
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST);
 MFRC522 rfid(RFID_SS, RFID_RST);
 Servo servoGerbang;
+DHT dht(DHT_PIN, DHT22);
 
 enum Status { S_AMAN, S_GETAR, S_SEDANG, S_KUAT };
 int tampilan = -1;
@@ -61,7 +65,13 @@ float gx = 0, gy = 0, gz = 0;      // kecepatan sudut per sumbu (derajat per det
 float suhuC = 0;                   // suhu chip MPU (bukan suhu ruangan)
 float gTotal = 0;                  // besar total percepatan (g)
 
-uint32_t tUI = 0;                  // waktu terakhir angka di layar diperbarui
+uint32_t tUI = 0;                  
+
+float suhuRuang = NAN;
+float kelembapan = NAN;
+int gas = 0;
+bool gasBahaya = false;
+uint32_t gasBahayaSampai = 0;
 
 // isi dengan UID kartu kamu, lihat di Serial Monitor waktu kartu ditempel
 const byte KARTU_OK[][4] = {
@@ -71,7 +81,7 @@ const byte KARTU_OK[][4] = {
 const int JML_KARTU = sizeof(KARTU_OK) / sizeof(KARTU_OK[0]);
 
 bool gerbangBuka = false;
-bool modeGempa = false;          // dipakai buat buka gerbang otomatis saat gempa
+bool modeGempa = false;          //  buka gerbang otomatis saat gempa
 uint32_t gerbangTutupAt = 0;
 uint32_t tolakSampai = 0;
 int gateTampil = -1;             // 0 tutup, 1 buka, 2 ditolak
@@ -318,14 +328,34 @@ void cekButton() {
   }
 }
 
+void bacaLingkungan() {
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    kelembapan = h;
+    suhuRuang = t;
+  }
+
+  int g = analogRead(Gas_PIN);
+  gas = g;
+  if (g > 3000) {
+    gasBahaya = true;
+    gasBahayaSampai = millis() + GAS_PANAS_MS;
+  } else if (gasBahaya && millis() > gasBahayaSampai) {
+    gasBahaya = false;
+  }
+}
+
 // ---------- setup & loop ----------
 
 void setup() {
   Serial.begin(115200);
+  dht.begin();
   delay(300);
   Serial.println();
   Serial.println("=== BOOT ===");
   Serial.printf("Alasan reset: %s\n", alasanReset());
+
 
   // kunci dua chip SPI dulu supaya tidak saling nyaut
   pinMode(TFT_CS, OUTPUT);   digitalWrite(TFT_CS, HIGH);
