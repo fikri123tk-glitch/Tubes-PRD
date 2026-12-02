@@ -42,8 +42,8 @@
 
 #define LEBAR_LAYAR 128        
 #define TH_RINGAN 0.05
-#define TH_SEDANG 0.20
-#define TH_KUAT   0.50
+#define TH_SEDANG 0.10
+#define TH_KUAT   0.20
 
 #define JENDELA_MS     100  
 #define HIT_MASUK      3     
@@ -131,13 +131,13 @@ bool bacaG(float &g) {
   uint8_t b[14];
   for (int i = 0; i < 14; i++) b[i] = Wire.read();
 
-  ax = (int16_t)((b[0] << 8) | b[1]) / 8192.0;     // range +-4 g
+  ax = (int16_t)((b[0] << 8) | b[1]) / 8192.0;    
   ay = (int16_t)((b[2] << 8) | b[3]) / 8192.0;
   az = (int16_t)((b[4] << 8) | b[5]) / 8192.0;
   suhuC = (int16_t)((b[6] << 8) | b[7]) / 333.87 + 21.0;
-  gx = (int16_t)((b[8] << 8) | b[9]) / 131.0;      // range +-250 derajat per detik
+  gx = (int16_t)((b[8] << 8) | b[9]) / 131.0;      
   gy = (int16_t)((b[10] << 8) | b[11]) / 131.0;
-  gz = (int16_t)((b[12] << 8) | b[13]) / 131.0;
+  gz = (int16_t)((b[12] << 8) | b[13]) / 131.0; 
 
   g = sqrt(ax * ax + ay * ay + az * az);
   gTotal = g;
