@@ -7,9 +7,9 @@
 #include <MFRC522.h>
 #include <ESP32Servo.h>
 #include "esp_system.h"
+
 #define PAKAI_RFID  1
 #define PAKAI_SERVO 1
-#define GAS_PANAS_MS 20000 
 
 // ---------- pin ----------
 #define TFT_CS  5
@@ -26,7 +26,8 @@
 #define SPI_MOSI 23
 
 #define BUZZER_PIN 12
-#define BEEP_MS    150
+#define BEEP_MS    150   
+#define BEEP_CEPAT_MS 70 
 
 #define RFID_SS   4
 #define RFID_RST  27
@@ -36,18 +37,25 @@
 #define BTN2 33
 #define BTN3 26
 
-#define SERVO_TUTUP     0      
-#define SERVO_BUKA      90     
-#define GERBANG_BUKA_MS 3000   
+// ---------- pengaturan ----------
+#define SERVO_TUTUP     0
+#define SERVO_BUKA      90
+#define GERBANG_BUKA_MS 3000
 
-#define LEBAR_LAYAR 128        
-#define TH_RINGAN 0.05
-#define TH_SEDANG 0.10
+#define LEBAR_LAYAR 128
+
+// ambang simpangan dari kondisi diam (g)
+#define TH_RINGAN 0.10
+#define TH_SEDANG 0.15
 #define TH_KUAT   0.20
 
-#define JENDELA_MS     100  
-#define HIT_MASUK      3     
-#define TENANG_KELUAR  20    
+#define JENDELA_MS     100   // puncak guncangan dihitung tiap 100 ms
+#define HIT_MASUK      3     // 3 jendela beruntun (0,3 detik) baru dianggap gempa
+#define TENANG_KELUAR  20    // 20 jendela tenang (2 detik) baru status gempa padam
+
+#define GAS_PANAS_MS   20000 
+#define GAS_AMBANG     3000  // nilai ADC (0-4095) di atas ini dianggap bahaya, setel sesuai sensormu
+#define GAS_TAHAN_MS   10000  
 
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST);
 MFRC522 rfid(RFID_SS, RFID_RST);
@@ -65,7 +73,7 @@ float gx = 0, gy = 0, gz = 0;      // kecepatan sudut per sumbu (derajat per det
 float suhuC = 0;                   // suhu chip MPU (bukan suhu ruangan)
 float gTotal = 0;                  // besar total percepatan (g)
 
-uint32_t tUI = 0;                  
+uint32_t tUI = 0;
 
 float suhuRuang = NAN;
 float kelembapan = NAN;
@@ -76,12 +84,13 @@ uint32_t gasBahayaSampai = 0;
 // isi dengan UID kartu kamu, lihat di Serial Monitor waktu kartu ditempel
 const byte KARTU_OK[][4] = {
   {0x23, 0xE0, 0x51, 0x07},
-  {0xFA, 0xFA, 0x91, 0xD5}
+  {0xFA, 0xFA, 0x91, 0xD5},
+  {0x4A, 0xF4, 0x90, 0xD5}
 };
 const int JML_KARTU = sizeof(KARTU_OK) / sizeof(KARTU_OK[0]);
 
 bool gerbangBuka = false;
-bool modeGempa = false;          //  buka gerbang otomatis saat gempa
+bool modeGempa = false;          // buka gerbang otomatis saat gempa
 uint32_t gerbangTutupAt = 0;
 uint32_t tolakSampai = 0;
 int gateTampil = -1;             // 0 tutup, 1 buka, 2 ditolak
@@ -122,7 +131,7 @@ uint8_t baca1(uint8_t reg) {
   return Wire.read();
 }
 
-// baca 14 byte sekaligus: accel XYZ, suhu, gyro XYZ. Hasil total percepatan lewat parameter g.
+// baca 14 byte sekaligus: accel XYZ, suhu, gyro XYZ. Total percepatan keluar lewat parameter g.
 bool bacaG(float &g) {
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x3B);
@@ -131,17 +140,46 @@ bool bacaG(float &g) {
   uint8_t b[14];
   for (int i = 0; i < 14; i++) b[i] = Wire.read();
 
-  ax = (int16_t)((b[0] << 8) | b[1]) / 8192.0;    
+  ax = (int16_t)((b[0] << 8) | b[1]) / 8192.0;     // range +-4 g
   ay = (int16_t)((b[2] << 8) | b[3]) / 8192.0;
   az = (int16_t)((b[4] << 8) | b[5]) / 8192.0;
   suhuC = (int16_t)((b[6] << 8) | b[7]) / 333.87 + 21.0;
-  gx = (int16_t)((b[8] << 8) | b[9]) / 131.0;      
+  gx = (int16_t)((b[8] << 8) | b[9]) / 131.0;      // range +-250 dps
   gy = (int16_t)((b[10] << 8) | b[11]) / 131.0;
-  gz = (int16_t)((b[12] << 8) | b[13]) / 131.0; 
+  gz = (int16_t)((b[12] << 8) | b[13]) / 131.0;
 
   g = sqrt(ax * ax + ay * ay + az * az);
   gTotal = g;
   return true;
+}
+
+// ---------- DHT22 dan sensor gas ----------
+
+void bacaLingkungan() {
+  static uint32_t tDHT = 0, tGas = 0;
+
+  if (millis() - tDHT >= 2000) {          // DHT22 minimal 2 detik antar bacaan
+    tDHT = millis();
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+    if (!isnan(h) && !isnan(t)) {
+      kelembapan = h;
+      suhuRuang = t;
+    }
+  }
+
+  if (millis() - tGas >= 250) {
+    tGas = millis();
+    gas = analogRead(Gas_PIN);
+    if (millis() > GAS_PANAS_MS && gas > GAS_AMBANG) {
+      if (!gasBahaya) Serial.printf("GAS BAHAYA (ADC %d)\n", gas);
+      gasBahaya = true;
+      gasBahayaSampai = millis() + GAS_TAHAN_MS;
+    } else if (gasBahaya && (int32_t)(millis() - gasBahayaSampai) >= 0) {
+      gasBahaya = false;
+      Serial.println("Gas kembali aman");
+    }
+  }
 }
 
 // ---------- tampilan (portrait 128 x 160) ----------
@@ -157,8 +195,8 @@ void tengah(const char *t, int y, int size) {
 void gambar(int s) {
   if (s == tampilan) return;
   tampilan = s;
-  gateTampil = -1;   
-  tUI = 0;           
+  gateTampil = -1;   // paksa gambar ulang info gerbang
+  tUI = 0;           // paksa gambar ulang angka sensor
   const char *nama[] = {"AMAN", "GETARAN RINGAN", "GEMPA SEDANG", "GEMPA KUAT"};
   Serial.printf("Status: %s\n", nama[s]);
 
@@ -185,11 +223,13 @@ void gambar(int s) {
 
   tft.drawFastHLine(0, 36, LEBAR_LAYAR, ST77XX_WHITE);
   tft.drawFastHLine(0, 118, LEBAR_LAYAR, ST77XX_WHITE);
+  // area bawah (gerbang, suhu, gas) selalu hitam supaya teks gas merah tetap terbaca
+  tft.fillRect(0, 119, LEBAR_LAYAR, 41, ST77XX_BLACK);
 }
 
-// semua angka MPU: accel XYZ, gyro XYZ, total, simpangan, suhu
+// angka MPU di tengah, suhu/kelembapan/gas di bawah
 void updateUI(float simp) {
-  char buf[24];
+  char buf[32];
   tft.setTextSize(1);
 
   tft.setTextColor(ST77XX_YELLOW, bgSekarang);
@@ -207,30 +247,54 @@ void updateUI(float simp) {
   snprintf(buf, sizeof(buf), "Total   %.3f g ", gTotal);  tft.setCursor(2, 86);   tft.print(buf);
   snprintf(buf, sizeof(buf), "Simpang %.3f g ", simp);    tft.setCursor(2, 96);   tft.print(buf);
   snprintf(buf, sizeof(buf), "Suhu %5.1f C", suhuC);      tft.setCursor(2, 106);  tft.print(buf);
+
+  // suhu ruang dan kelembapan dari DHT22
+  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+  if (isnan(suhuRuang)) snprintf(buf, sizeof(buf), "DHT: belum terbaca  ");
+  else                  snprintf(buf, sizeof(buf), "T:%.1fC  H:%.0f%%      ", suhuRuang, kelembapan);
+  tft.setCursor(2, 133);  tft.print(buf);
+
+  // gas
+  if (gasBahaya) {
+    tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
+    snprintf(buf, sizeof(buf), "GAS BAHAYA! %4d   ", gas);
+  } else if (millis() < GAS_PANAS_MS) {
+    tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
+    snprintf(buf, sizeof(buf), "Gas: pemanasan...  ");
+  } else {
+    tft.setTextColor(ST77XX_GREEN, ST77XX_BLACK);
+    snprintf(buf, sizeof(buf), "Gas: %4d aman     ", gas);
+  }
+  tft.setCursor(2, 145);  tft.print(buf);
 }
 
 void gambarGerbang(int st) {
   if (st == gateTampil) return;
   gateTampil = st;
   tft.setTextSize(1);
-  tft.setTextColor(ST77XX_WHITE, bgSekarang);
-  tft.setCursor(4, 124);
+  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+  tft.setCursor(4, 122);
   if (st == 1)      tft.print("Gerbang: BUKA    ");
   else if (st == 2) tft.print("Kartu ditolak   ");
   else              tft.print("Gerbang: TUTUP  ");
 }
 
-// buzzer 
+// ---------- buzzer ----------
 
-int modeBuzzer = 0;   // 0 mati, 1 putus-putus, 2 bunyi terus
+int modeBuzzer = 0;   // 0 mati, 1 putus-putus (getaran), 2 bunyi terus (gempa), 3 putus-putus cepat (gas)
 
 void updateBuzzer() {
-  if (mute || modeBuzzer == 0) digitalWrite(BUZZER_PIN, LOW);
-  else if (modeBuzzer == 2)    digitalWrite(BUZZER_PIN, HIGH);
-  else                         digitalWrite(BUZZER_PIN, ((millis() / BEEP_MS) % 2) ? LOW : HIGH);
+  if (mute || modeBuzzer == 0) {
+    digitalWrite(BUZZER_PIN, LOW);
+  } else if (modeBuzzer == 2) {
+    digitalWrite(BUZZER_PIN, HIGH);
+  } else {
+    uint32_t periode = (modeBuzzer == 3) ? BEEP_CEPAT_MS : BEEP_MS;
+    digitalWrite(BUZZER_PIN, ((millis() / periode) % 2) ? LOW : HIGH);
+  }
 }
 
-// RFID & gerbang 
+// ---------- RFID dan gerbang ----------
 
 void bukaGerbang() {
 #if PAKAI_SERVO
@@ -299,7 +363,7 @@ void updateGerbang() {
   else                        gambarGerbang(gerbangBuka ? 1 : 0);
 }
 
-// ---------- button ----------
+// ---------- tombol ----------
 
 bool tekan(int pin, int idx) {
   static bool lama[3] = {HIGH, HIGH, HIGH};
@@ -328,25 +392,7 @@ void cekButton() {
   }
 }
 
-void bacaLingkungan() {
-  float h = dht.readHumidity();
-  float t = dht.readTemperature();
-  if (!isnan(h) && !isnan(t)) {
-    kelembapan = h;
-    suhuRuang = t;
-  }
-
-  int g = analogRead(Gas_PIN);
-  gas = g;
-  if (g > 3000) {
-    gasBahaya = true;
-    gasBahayaSampai = millis() + GAS_PANAS_MS;
-  } else if (gasBahaya && millis() > gasBahayaSampai) {
-    gasBahaya = false;
-  }
-}
-
-// ---------- setup & loop ----------
+// ---------- setup dan loop ----------
 
 void setup() {
   Serial.begin(115200);
@@ -356,7 +402,6 @@ void setup() {
   Serial.println("=== BOOT ===");
   Serial.printf("Alasan reset: %s\n", alasanReset());
 
-
   // kunci dua chip SPI dulu supaya tidak saling nyaut
   pinMode(TFT_CS, OUTPUT);   digitalWrite(TFT_CS, HIGH);
   pinMode(RFID_SS, OUTPUT);  digitalWrite(RFID_SS, HIGH);
@@ -364,12 +409,13 @@ void setup() {
 
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
+  pinMode(Gas_PIN, INPUT);
   pinMode(BTN1, INPUT_PULLUP);
   pinMode(BTN2, INPUT_PULLUP);
   pinMode(BTN3, INPUT_PULLUP);
 
   tft.initR(INITR_BLACKTAB);   // kalau warna aneh, coba INITR_GREENTAB
-  tft.setRotation(2);          // 0 = portrait, kalau terbalik atas-bawah ganti jadi 2
+  tft.setRotation(2);          // portrait 128x160, kalau terbalik atas-bawah ganti jadi 0
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextWrap(false);
   tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
@@ -450,11 +496,19 @@ void loop() {
   static float puncak = 0, terakhir = 0;
   static int hit = 0, tenang = 0, levelMax = 0;
   static bool gempa = false;
-  static uint32_t getarSampai = 0;   // getaran ringan dianggap masih berlangsung sampai waktu ini
+  static uint32_t getarSampai = 0;                // getaran ringan dianggap berlangsung sampai waktu ini
   static float gMin = 9, gMax = 0, gJumlah = 0;   // statistik per jendela buat mendeteksi diam
   static int gN = 0, diam = 0;
 
+  // status gabungan dihitung tiap putaran, jadi buzzer tetap benar walau MPU sempat gagal baca
+  bool sim = millis() < simSampai;
+  bool getar = millis() < getarSampai;
+  modeGempa = gempa || sim;
+  // prioritas: gempa (terus) > gas bahaya (cepat) > getaran (putus-putus) > mati
+  modeBuzzer = modeGempa ? 2 : (gasBahaya ? 3 : (getar ? 1 : 0));
+
   updateBuzzer();
+  bacaLingkungan();
 #if PAKAI_RFID
   cekKartu();
 #endif
@@ -503,15 +557,13 @@ void loop() {
       }
     }
 
-    bool sim = millis() < simSampai;
-    bool getar = millis() < getarSampai;
+    sim = millis() < simSampai;
+    getar = millis() < getarSampai;
     bool gempaAktif = gempa || sim;
     modeGempa = gempaAktif;
 
     if (gempaAktif) gambar((sim || levelMax >= 3) ? S_KUAT : S_SEDANG);
     else            gambar(getar ? S_GETAR : S_AMAN);
-
-    modeBuzzer = gempaAktif ? 2 : (getar ? 1 : 0);
   }
 
   if (millis() - tUI > 200 && tampilan >= 0) {
