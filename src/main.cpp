@@ -81,7 +81,7 @@ int gas = 0;
 bool gasBahaya = false;
 uint32_t gasBahayaSampai = 0;
 
-// isi dengan UID kartu kamu, lihat di Serial Monitor waktu kartu ditempel
+
 const byte KARTU_OK[][4] = {
   {0x23, 0xE0, 0x51, 0x07},
   {0xFA, 0xFA, 0x91, 0xD5},
@@ -90,10 +90,10 @@ const byte KARTU_OK[][4] = {
 const int JML_KARTU = sizeof(KARTU_OK) / sizeof(KARTU_OK[0]);
 
 bool gerbangBuka = false;
-bool modeGempa = false;          // buka gerbang otomatis saat gempa
+bool modeGempa = false;          
 uint32_t gerbangTutupAt = 0;
 uint32_t tolakSampai = 0;
-int gateTampil = -1;             // 0 tutup, 1 buka, 2 ditolak
+int gateTampil = -1;            
 
 bool mute = false;
 uint32_t simSampai = 0;          // simulasi gempa aktif sampai waktu ini
