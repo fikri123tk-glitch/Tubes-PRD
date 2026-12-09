@@ -1,3 +1,13 @@
+// Smart Komplek: deteksi gempa, sensor gas, DHT22, RFID gerbang, dan alert rumah
+// Board: ESP32 DevKit (PlatformIO, framework Arduino)
+//
+// Fungsi button:
+//   BTN1 = alert rumah 1, BTN2 = alert rumah 2, BTN3 = alert rumah 3
+//   Ditekan: layar biru "ALERT RUMAH N" dan buzzer bunyi lambat selama ALERT_MS
+//
+// Prioritas buzzer: gempa (terus) > gas bahaya (cepat) > alert rumah (lambat) > getaran (putus-putus)
+// Prioritas layar : gempa > alert rumah > getaran > aman
+
 #include <Arduino.h>
 #include <DHT.h>
 #include <Wire.h>
@@ -26,8 +36,9 @@
 #define SPI_MOSI 23
 
 #define BUZZER_PIN 12
-#define BEEP_MS    150   
-#define BEEP_CEPAT_MS 70 
+#define BEEP_MS       150   // getaran: putus-putus sedang
+#define BEEP_CEPAT_MS 70    // gas bahaya: putus-putus cepat
+#define BEEP_ALERT_MS 300   // alert rumah: putus-putus lambat
 
 #define RFID_SS   4
 #define RFID_RST  27
@@ -44,6 +55,8 @@
 
 #define LEBAR_LAYAR 128
 
+#define ALERT_MS 5000   // alert rumah tampil dan buzzer bunyi selama 5 detik
+
 // ambang simpangan dari kondisi diam (g)
 #define TH_RINGAN 0.10
 #define TH_SEDANG 0.15
@@ -53,16 +66,16 @@
 #define HIT_MASUK      3     // 3 jendela beruntun (0,3 detik) baru dianggap gempa
 #define TENANG_KELUAR  20    // 20 jendela tenang (2 detik) baru status gempa padam
 
-#define GAS_PANAS_MS   20000 
+#define GAS_PANAS_MS   20000
 #define GAS_AMBANG     3000  // nilai ADC (0-4095) di atas ini dianggap bahaya, setel sesuai sensormu
-#define GAS_TAHAN_MS   10000  
+#define GAS_TAHAN_MS   10000
 
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST);
 MFRC522 rfid(RFID_SS, RFID_RST);
 Servo servoGerbang;
 DHT dht(DHT_PIN, DHT22);
 
-enum Status { S_AMAN, S_GETAR, S_SEDANG, S_KUAT };
+enum Status { S_AMAN, S_GETAR, S_SEDANG, S_KUAT, S_ALERT };
 int tampilan = -1;
 uint16_t bgSekarang = ST77XX_BLACK;
 float dasar = 1.0;   // besar tarikan saat diam, diukur waktu kalibrasi
@@ -81,6 +94,9 @@ int gas = 0;
 bool gasBahaya = false;
 uint32_t gasBahayaSampai = 0;
 
+// alert rumah
+int rumahAlert = 0;              // nomor rumah yang memicu alert
+uint32_t alertSampai = 0;        // alert aktif sampai waktu ini
 
 const byte KARTU_OK[][4] = {
   {0x23, 0xE0, 0x51, 0x07},
@@ -90,10 +106,10 @@ const byte KARTU_OK[][4] = {
 const int JML_KARTU = sizeof(KARTU_OK) / sizeof(KARTU_OK[0]);
 
 bool gerbangBuka = false;
-bool modeGempa = false;          
+bool modeGempa = false;
 uint32_t gerbangTutupAt = 0;
 uint32_t tolakSampai = 0;
-int gateTampil = -1;            
+int gateTampil = -1;
 
 bool mute = false;
 uint32_t simSampai = 0;          // simulasi gempa aktif sampai waktu ini
@@ -197,7 +213,7 @@ void gambar(int s) {
   tampilan = s;
   gateTampil = -1;   // paksa gambar ulang info gerbang
   tUI = 0;           // paksa gambar ulang angka sensor
-  const char *nama[] = {"AMAN", "GETARAN RINGAN", "GEMPA SEDANG", "GEMPA KUAT"};
+  const char *nama[] = {"AMAN", "GETARAN RINGAN", "GEMPA SEDANG", "GEMPA KUAT", "ALERT RUMAH"};
   Serial.printf("Status: %s\n", nama[s]);
 
   tft.setTextWrap(false);
@@ -213,6 +229,14 @@ void gambar(int s) {
     tft.setTextColor(ST77XX_YELLOW, bgSekarang);
     tengah("GETARAN", 4, 2);
     tengah("Ringan, belum gempa", 24, 1);
+  } else if (s == S_ALERT) {
+    bgSekarang = ST77XX_BLUE;
+    tft.fillScreen(bgSekarang);
+    tft.setTextColor(ST77XX_WHITE, bgSekarang);
+    tengah("ALERT", 2, 2);
+    char buf[12];
+    snprintf(buf, sizeof(buf), "RUMAH %d", rumahAlert);
+    tengah(buf, 20, 2);
   } else {
     bgSekarang = ST77XX_RED;
     tft.fillScreen(bgSekarang);
@@ -281,7 +305,9 @@ void gambarGerbang(int st) {
 
 // ---------- buzzer ----------
 
-int modeBuzzer = 0;   // 0 mati, 1 putus-putus (getaran), 2 bunyi terus (gempa), 3 putus-putus cepat (gas)
+// 0 mati, 1 putus-putus sedang (getaran), 2 bunyi terus (gempa),
+// 3 putus-putus cepat (gas), 4 putus-putus lambat (alert rumah)
+int modeBuzzer = 0;
 
 void updateBuzzer() {
   if (mute || modeBuzzer == 0) {
@@ -289,7 +315,9 @@ void updateBuzzer() {
   } else if (modeBuzzer == 2) {
     digitalWrite(BUZZER_PIN, HIGH);
   } else {
-    uint32_t periode = (modeBuzzer == 3) ? BEEP_CEPAT_MS : BEEP_MS;
+    uint32_t periode = BEEP_MS;
+    if (modeBuzzer == 3) periode = BEEP_CEPAT_MS;
+    else if (modeBuzzer == 4) periode = BEEP_ALERT_MS;
     digitalWrite(BUZZER_PIN, ((millis() / periode) % 2) ? LOW : HIGH);
   }
 }
@@ -363,7 +391,7 @@ void updateGerbang() {
   else                        gambarGerbang(gerbangBuka ? 1 : 0);
 }
 
-// ---------- tombol ----------
+// ---------- tombol rumah ----------
 
 bool tekan(int pin, int idx) {
   static bool lama[3] = {HIGH, HIGH, HIGH};
@@ -377,19 +405,17 @@ bool tekan(int pin, int idx) {
   return false;
 }
 
+void picuAlert(int rumah) {
+  rumahAlert = rumah;
+  alertSampai = millis() + ALERT_MS;
+  tampilan = -1;   // paksa layar digambar ulang walau sebelumnya juga alert
+  Serial.printf("ALERT rumah %d\n", rumah);
+}
+
 void cekButton() {
-  if (tekan(BTN1, 0)) {   // gerbang manual
-    if (gerbangBuka) tutupGerbang();
-    else { bukaGerbang(); gerbangTutupAt = millis() + GERBANG_BUKA_MS; }
-  }
-  if (tekan(BTN2, 1)) {   // mute buzzer
-    mute = !mute;
-    Serial.printf("Buzzer %s\n", mute ? "MUTE" : "AKTIF");
-  }
-  if (tekan(BTN3, 2)) {   // simulasi gempa 5 detik
-    simSampai = millis() + 5000;
-    Serial.println("Simulasi gempa 5 detik");
-  }
+  if (tekan(BTN1, 0)) picuAlert(1);
+  if (tekan(BTN2, 1)) picuAlert(2);
+  if (tekan(BTN3, 2)) picuAlert(3);
 }
 
 // ---------- setup dan loop ----------
@@ -503,9 +529,10 @@ void loop() {
   // status gabungan dihitung tiap putaran, jadi buzzer tetap benar walau MPU sempat gagal baca
   bool sim = millis() < simSampai;
   bool getar = millis() < getarSampai;
+  bool alert = millis() < alertSampai;
   modeGempa = gempa || sim;
-  // prioritas: gempa (terus) > gas bahaya (cepat) > getaran (putus-putus) > mati
-  modeBuzzer = modeGempa ? 2 : (gasBahaya ? 3 : (getar ? 1 : 0));
+  // prioritas: gempa (terus) > gas bahaya (cepat) > alert rumah (lambat) > getaran (sedang) > mati
+  modeBuzzer = modeGempa ? 2 : (gasBahaya ? 3 : (alert ? 4 : (getar ? 1 : 0)));
 
   updateBuzzer();
   bacaLingkungan();
@@ -559,10 +586,12 @@ void loop() {
 
     sim = millis() < simSampai;
     getar = millis() < getarSampai;
+    alert = millis() < alertSampai;
     bool gempaAktif = gempa || sim;
     modeGempa = gempaAktif;
 
     if (gempaAktif) gambar((sim || levelMax >= 3) ? S_KUAT : S_SEDANG);
+    else if (alert) gambar(S_ALERT);
     else            gambar(getar ? S_GETAR : S_AMAN);
   }
 
