@@ -1,13 +1,3 @@
-// Smart Komplek: deteksi gempa, sensor gas, DHT22, RFID gerbang, dan alert rumah
-// Board: ESP32 DevKit (PlatformIO, framework Arduino)
-//
-// Fungsi button:
-//   BTN1 = alert rumah 1, BTN2 = alert rumah 2, BTN3 = alert rumah 3
-//   Ditekan: layar biru "ALERT RUMAH N" dan buzzer bunyi lambat selama ALERT_MS
-//
-// Prioritas buzzer: gempa (terus) > gas bahaya (cepat) > alert rumah (lambat) > getaran (putus-putus)
-// Prioritas layar : gempa > alert rumah > getaran > aman
-
 #include <Arduino.h>
 #include <DHT.h>
 #include <Wire.h>
@@ -53,9 +43,11 @@
 #define SERVO_BUKA      90
 #define GERBANG_BUKA_MS 3000
 
-#define LEBAR_LAYAR 128
-
-#define ALERT_MS 5000   // alert rumah tampil dan buzzer bunyi selama 5 detik
+// layar landscape
+#define LEBAR_LAYAR  160
+#define TINGGI_LAYAR 128
+#define Y_GARIS_ATAS  34    // garis pemisah di bawah judul
+#define Y_GARIS_BAWAH 104   // garis pemisah di atas area gerbang dan gas
 
 // ambang simpangan dari kondisi diam (g)
 #define TH_RINGAN 0.10
@@ -94,9 +86,8 @@ int gas = 0;
 bool gasBahaya = false;
 uint32_t gasBahayaSampai = 0;
 
-// alert rumah
-int rumahAlert = 0;              // nomor rumah yang memicu alert
-uint32_t alertSampai = 0;        // alert aktif sampai waktu ini
+// alert rumah: true selama belum dimatikan dengan menekan button yang sama lagi
+bool alertRumah[3] = {false, false, false};
 
 const byte KARTU_OK[][4] = {
   {0x23, 0xE0, 0x51, 0x07},
@@ -198,7 +189,21 @@ void bacaLingkungan() {
   }
 }
 
-// ---------- tampilan (portrait 128 x 160) ----------
+// ---------- alert rumah ----------
+
+bool adaAlert() {
+  return alertRumah[0] || alertRumah[1] || alertRumah[2];
+}
+
+// tekan sekali = alert rumah itu aktif, tekan lagi = alert rumah itu mati
+void ubahAlert(int rumah) {
+  bool &a = alertRumah[rumah - 1];
+  a = !a;
+  Serial.printf("Rumah %d: %s\n", rumah, a ? "ALERT AKTIF" : "ALERT DIMATIKAN");
+  tampilan = -1;   // paksa layar digambar ulang supaya daftar rumah ikut berubah
+}
+
+// ---------- tampilan (landscape 160 x 128) ----------
 
 // cetak teks rata tengah secara horizontal
 void tengah(const char *t, int y, int size) {
@@ -221,64 +226,83 @@ void gambar(int s) {
     bgSekarang = ST77XX_BLACK;
     tft.fillScreen(bgSekarang);
     tft.setTextColor(ST77XX_GREEN, bgSekarang);
-    tengah("AMAN", 4, 2);
-    tengah("Tidak ada getaran", 24, 1);
+    tengah("AMAN", 2, 2);
+    tengah("Tidak ada getaran", 22, 1);
   } else if (s == S_GETAR) {
     bgSekarang = ST77XX_BLACK;
     tft.fillScreen(bgSekarang);
     tft.setTextColor(ST77XX_YELLOW, bgSekarang);
-    tengah("GETARAN", 4, 2);
-    tengah("Ringan, belum gempa", 24, 1);
+    tengah("GETARAN", 2, 2);
+    tengah("Ringan, belum gempa", 22, 1);
   } else if (s == S_ALERT) {
-    bgSekarang = ST77XX_BLUE;
+    bgSekarang = ST77XX_RED;
     tft.fillScreen(bgSekarang);
     tft.setTextColor(ST77XX_WHITE, bgSekarang);
-    tengah("ALERT", 2, 2);
-    char buf[12];
-    snprintf(buf, sizeof(buf), "RUMAH %d", rumahAlert);
-    tengah(buf, 20, 2);
+    tengah("ALERT", 0, 2);
+    char buf[24] = "RUMAH";
+    for (int i = 0; i < 3; i++) {
+      if (alertRumah[i]) {
+        char d[4];
+        snprintf(d, sizeof(d), " %d", i + 1);
+        strcat(buf, d);
+      }
+    }
+    tengah(buf, 17, 2);
   } else {
     bgSekarang = ST77XX_RED;
     tft.fillScreen(bgSekarang);
     tft.setTextColor(ST77XX_WHITE, bgSekarang);
-    tengah("GEMPA", 4, 2);
-    tengah(s == S_SEDANG ? "Level SEDANG" : "Level KUAT", 24, 1);
+    tengah("GEMPA", 2, 2);
+    tengah(s == S_SEDANG ? "Level SEDANG" : "Level KUAT", 22, 1);
   }
 
-  tft.drawFastHLine(0, 36, LEBAR_LAYAR, ST77XX_WHITE);
-  tft.drawFastHLine(0, 118, LEBAR_LAYAR, ST77XX_WHITE);
-  // area bawah (gerbang, suhu, gas) selalu hitam supaya teks gas merah tetap terbaca
-  tft.fillRect(0, 119, LEBAR_LAYAR, 41, ST77XX_BLACK);
+  tft.drawFastHLine(0, Y_GARIS_ATAS, LEBAR_LAYAR, ST77XX_WHITE);
+  tft.drawFastHLine(0, Y_GARIS_BAWAH, LEBAR_LAYAR, ST77XX_WHITE);
+  // area bawah (gerbang dan gas) selalu hitam supaya teks gas merah tetap terbaca
+  tft.fillRect(0, Y_GARIS_BAWAH + 1, LEBAR_LAYAR, TINGGI_LAYAR - Y_GARIS_BAWAH - 1, ST77XX_BLACK);
 }
 
-// angka MPU di tengah, suhu/kelembapan/gas di bawah
+// kolom kiri: accel dan ringkasan MPU, kolom kanan: gyro dan DHT22, bawah: gas
 void updateUI(float simp) {
   char buf[32];
+  const int KIRI = 2, KANAN = 84;
   tft.setTextSize(1);
 
+  // judul kolom
   tft.setTextColor(ST77XX_YELLOW, bgSekarang);
-  tft.setCursor(2, 40);   tft.print("ACCEL(g)");
-  tft.setCursor(68, 40);  tft.print("GYRO(dps)");
+  tft.setCursor(KIRI, 37);   tft.print("ACCEL(g)");
+  tft.setCursor(KANAN, 37);  tft.print("GYRO(dps)");
 
   tft.setTextColor(ST77XX_WHITE, bgSekarang);
-  snprintf(buf, sizeof(buf), "X:%+.3f", ax);   tft.setCursor(2, 52);   tft.print(buf);
-  snprintf(buf, sizeof(buf), "Y:%+.3f", ay);   tft.setCursor(2, 62);   tft.print(buf);
-  snprintf(buf, sizeof(buf), "Z:%+.3f", az);   tft.setCursor(2, 72);   tft.print(buf);
-  snprintf(buf, sizeof(buf), "X:%+6.1f", gx);  tft.setCursor(68, 52);  tft.print(buf);
-  snprintf(buf, sizeof(buf), "Y:%+6.1f", gy);  tft.setCursor(68, 62);  tft.print(buf);
-  snprintf(buf, sizeof(buf), "Z:%+6.1f", gz);  tft.setCursor(68, 72);  tft.print(buf);
+  snprintf(buf, sizeof(buf), "X:%+.3f", ax);   tft.setCursor(KIRI, 46);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "Y:%+.3f", ay);   tft.setCursor(KIRI, 55);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "Z:%+.3f", az);   tft.setCursor(KIRI, 64);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "X:%+6.1f", gx);  tft.setCursor(KANAN, 46);  tft.print(buf);
+  snprintf(buf, sizeof(buf), "Y:%+6.1f", gy);  tft.setCursor(KANAN, 55);  tft.print(buf);
+  snprintf(buf, sizeof(buf), "Z:%+6.1f", gz);  tft.setCursor(KANAN, 64);  tft.print(buf);
 
-  snprintf(buf, sizeof(buf), "Total   %.3f g ", gTotal);  tft.setCursor(2, 86);   tft.print(buf);
-  snprintf(buf, sizeof(buf), "Simpang %.3f g ", simp);    tft.setCursor(2, 96);   tft.print(buf);
-  snprintf(buf, sizeof(buf), "Suhu %5.1f C", suhuC);      tft.setCursor(2, 106);  tft.print(buf);
+  // ringkasan MPU di kiri
+  snprintf(buf, sizeof(buf), "Tot  %.3f g", gTotal);  tft.setCursor(KIRI, 75);  tft.print(buf);
+  snprintf(buf, sizeof(buf), "Simp %.3f g", simp);    tft.setCursor(KIRI, 84);  tft.print(buf);
+  snprintf(buf, sizeof(buf), "MPU %5.1f C", suhuC);   tft.setCursor(KIRI, 93);  tft.print(buf);
 
-  // suhu ruang dan kelembapan dari DHT22
-  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-  if (isnan(suhuRuang)) snprintf(buf, sizeof(buf), "DHT: belum terbaca  ");
-  else                  snprintf(buf, sizeof(buf), "T:%.1fC  H:%.0f%%      ", suhuRuang, kelembapan);
-  tft.setCursor(2, 133);  tft.print(buf);
+  // DHT22 di kanan
+  tft.setTextColor(ST77XX_YELLOW, bgSekarang);
+  tft.setCursor(KANAN, 75);  tft.print("DHT22");
+  tft.setTextColor(ST77XX_WHITE, bgSekarang);
+  if (isnan(suhuRuang)) {
+    snprintf(buf, sizeof(buf), "T: belum    ");
+    tft.setCursor(KANAN, 84);  tft.print(buf);
+    snprintf(buf, sizeof(buf), "H: belum    ");
+    tft.setCursor(KANAN, 93);  tft.print(buf);
+  } else {
+    snprintf(buf, sizeof(buf), "T:%.1f C   ", suhuRuang);
+    tft.setCursor(KANAN, 84);  tft.print(buf);
+    snprintf(buf, sizeof(buf), "H:%.0f %%   ", kelembapan);
+    tft.setCursor(KANAN, 93);  tft.print(buf);
+  }
 
-  // gas
+  // gas, di area hitam paling bawah
   if (gasBahaya) {
     tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
     snprintf(buf, sizeof(buf), "GAS BAHAYA! %4d   ", gas);
@@ -289,7 +313,7 @@ void updateUI(float simp) {
     tft.setTextColor(ST77XX_GREEN, ST77XX_BLACK);
     snprintf(buf, sizeof(buf), "Gas: %4d aman     ", gas);
   }
-  tft.setCursor(2, 145);  tft.print(buf);
+  tft.setCursor(4, 118);  tft.print(buf);
 }
 
 void gambarGerbang(int st) {
@@ -297,7 +321,7 @@ void gambarGerbang(int st) {
   gateTampil = st;
   tft.setTextSize(1);
   tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-  tft.setCursor(4, 122);
+  tft.setCursor(4, 108);
   if (st == 1)      tft.print("Gerbang: BUKA    ");
   else if (st == 2) tft.print("Kartu ditolak   ");
   else              tft.print("Gerbang: TUTUP  ");
@@ -405,17 +429,10 @@ bool tekan(int pin, int idx) {
   return false;
 }
 
-void picuAlert(int rumah) {
-  rumahAlert = rumah;
-  alertSampai = millis() + ALERT_MS;
-  tampilan = -1;   // paksa layar digambar ulang walau sebelumnya juga alert
-  Serial.printf("ALERT rumah %d\n", rumah);
-}
-
 void cekButton() {
-  if (tekan(BTN1, 0)) picuAlert(1);
-  if (tekan(BTN2, 1)) picuAlert(2);
-  if (tekan(BTN3, 2)) picuAlert(3);
+  if (tekan(BTN1, 0)) ubahAlert(1);
+  if (tekan(BTN2, 1)) ubahAlert(2);
+  if (tekan(BTN3, 2)) ubahAlert(3);
 }
 
 // ---------- setup dan loop ----------
@@ -441,7 +458,7 @@ void setup() {
   pinMode(BTN3, INPUT_PULLUP);
 
   tft.initR(INITR_BLACKTAB);   // kalau warna aneh, coba INITR_GREENTAB
-  tft.setRotation(2);          // portrait 128x160, kalau terbalik atas-bawah ganti jadi 0
+  tft.setRotation(1);          // landscape 160x128, kalau terbalik (atas jadi bawah) ganti jadi 3
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextWrap(false);
   tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
@@ -488,8 +505,8 @@ void setup() {
   // kalibrasi 2 detik, sensor harus diam
   tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
   tft.setTextSize(1);
-  tft.setCursor(13, 70);  tft.print("Kalibrasi 2 detik");
-  tft.setCursor(13, 86);  tft.print("Jangan digerakkan");
+  tft.setCursor(29, 50);  tft.print("Kalibrasi 2 detik");
+  tft.setCursor(29, 66);  tft.print("Jangan digerakkan");
   float total = 0;
   int n = 0;
   for (int i = 0; i < 200; i++) {
@@ -529,7 +546,7 @@ void loop() {
   // status gabungan dihitung tiap putaran, jadi buzzer tetap benar walau MPU sempat gagal baca
   bool sim = millis() < simSampai;
   bool getar = millis() < getarSampai;
-  bool alert = millis() < alertSampai;
+  bool alert = adaAlert();
   modeGempa = gempa || sim;
   // prioritas: gempa (terus) > gas bahaya (cepat) > alert rumah (lambat) > getaran (sedang) > mati
   modeBuzzer = modeGempa ? 2 : (gasBahaya ? 3 : (alert ? 4 : (getar ? 1 : 0)));
@@ -586,7 +603,7 @@ void loop() {
 
     sim = millis() < simSampai;
     getar = millis() < getarSampai;
-    alert = millis() < alertSampai;
+    alert = adaAlert();
     bool gempaAktif = gempa || sim;
     modeGempa = gempaAktif;
 
