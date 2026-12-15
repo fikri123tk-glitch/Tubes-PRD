@@ -59,8 +59,8 @@
 #define TENANG_KELUAR  20    // 20 jendela tenang (2 detik) baru status gempa padam
 
 #define GAS_PANAS_MS   20000
-#define GAS_AMBANG     3000  // nilai ADC (0-4095) di atas ini dianggap bahaya, setel sesuai sensormu
-#define GAS_TAHAN_MS   10000
+#define GAS_AMBANG     300  // nilai ADC (0-4095) di atas ini dianggap bahaya, setel sesuai sensormu
+#define GAS_TAHAN_MS   1000
 
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST);
 MFRC522 rfid(RFID_SS, RFID_RST);
